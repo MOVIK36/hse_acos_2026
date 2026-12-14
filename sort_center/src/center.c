@@ -43,6 +43,38 @@ uint32_t request_parcel(sort_center_t *c, unsigned line, unsigned destination, u
     return 0;
 }
 
+bool input_complete(const sort_center_t *c) {
+    return !c->cfg.unlimited_mode && c->total_arrived >= c->cfg.num_parcels;
+}
+
+int try_accept_parcel(sort_center_t *c, unsigned line, unsigned destination, uint32_t now,
+                      bool *waiting, uint32_t *id) {
+    *id = 0;
+    if (c->total_arrived == UINT32_MAX) return -1;
+    ipc_sem_t *input = &c->inputs[line].free_slots;
+    if (sem_trywait(ipc_sem(input)) != 0) {
+        if (errno != EAGAIN && errno != EINTR) return -1;
+        if (!*waiting) {
+            *waiting = true;
+            ++c->total_waits;
+            log_event(now, "INPUT_STALL", "Линия %u ожидает свободного входного накопителя", line + 1);
+        }
+        return 0;
+    }
+    if (sem_trywait(ipc_sem(&c->parcel_free)) != 0) {
+        int error = errno;
+        sem_post(ipc_sem(input));
+        return error == EAGAIN || error == EINTR ? 0 : -1;
+    }
+    *id = request_parcel(c, line, destination, now);
+    if (!*id) {
+        sem_post(ipc_sem(input));
+        sem_post(ipc_sem(&c->parcel_free));
+        return -1;
+    }
+    return 0;
+}
+
 static int init_sem(sort_center_t *c, ipc_sem_t *s, unsigned value) {
     s->index = c->sem_count;
     if (c->sem_count >= MAX_SEMAPHORES) return -1;
@@ -55,7 +87,7 @@ static int init_sem(sort_center_t *c, ipc_sem_t *s, unsigned value) {
             return -1;
         }
     } else if (sem_init(&s->value, 1, value) != 0) return -1;
-    // Адрес пригоден для sem_destroy только в создавшем процессе.
+    // Для sem_destroy запоминаем адрес семафора в родительском процессе
     if (!named) handles[s->index] = &s->value;
     ++c->sem_count;
     return 0;
@@ -124,7 +156,6 @@ int center_open(const char *session, sort_center_t **result) {
     named = true;
     int fd = shm_open(prefix, O_RDWR, 0600);
     if (fd < 0) return -1;
-    // Сначала проверяем размер и признак готовности общей памяти.
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size != (off_t)sizeof(sort_center_t)) {
         close(fd);

@@ -19,8 +19,8 @@ typedef struct {
     unsigned index;
 } ipc_sem_t;
 
-// В общей памяти хранятся номера ячеек, а не адреса другого процесса.
-// Ноль означает пустую ячейку; посылки имеют номера 1..MAX_PARCELS.
+// В разных процессах адреса общей памяти могут отличаться
+// В очереди храним индекс ячейки плюс один, ноль означает пустое место
 typedef struct {
     uint32_t items[MAX_CAPACITY];
     uint32_t capacity, head, tail, count;
@@ -30,7 +30,7 @@ typedef struct {
 typedef struct {
     parcel_t data;
     ipc_sem_t done;
-    unsigned state; // 0 — свободна, 1 — запрос родителю, 2 — процесс создан.
+    unsigned state; // 0 свободна, 1 ждёт запуска, 2 процесс запущен
 } parcel_job_t;
 
 typedef struct {
@@ -63,15 +63,19 @@ typedef struct sort_center {
     uint64_t total_rescans, total_waits, sum_transit_ticks;
 } sort_center_t;
 
-// Дескрипторы именованных семафоров хранятся только в локальной памяти.
+// Дескрипторы именованных семафоров хранятся только в локальной памяти
 int center_create(const sim_config_t *cfg, sort_center_t **c);
 int center_open(const char *session, sort_center_t **c);
 void center_close(sort_center_t *c, bool owner);
 sem_t *ipc_sem(ipc_sem_t *s);
 void center_lock(sort_center_t *c);
 void center_unlock(sort_center_t *c);
-// Вызывается под mutex после резервирования мест во входе и в массиве посылок.
+// Вызывается под mutex после резервирования мест во входе и в массиве посылок
 uint32_t request_parcel(sort_center_t *c, unsigned line, unsigned destination, uint32_t now);
+bool input_complete(const sort_center_t *c);
+// Под mutex, индексы с нуля. При нехватке места id остаётся нулём
+int try_accept_parcel(sort_center_t *c, unsigned line, unsigned destination, uint32_t now,
+                      bool *waiting, uint32_t *id);
 void fifo_push(fifo_queue_t *q, sort_center_t *c, parcel_job_t *p);
 parcel_job_t *fifo_pop(fifo_queue_t *q, sort_center_t *c);
 

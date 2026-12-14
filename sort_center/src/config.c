@@ -162,7 +162,7 @@ int config_parse_args(sim_config_t *cfg, int argc, char *argv[]) {
         {NULL, 0, NULL, 0}
     };
     const char *short_options = "n:d:l:s:o:e:r:S:D:c:L:uqh";
-    // Сначала файлы, затем все CLI-переопределения, независимо от позиции -c.
+    // Параметры командной строки важнее настроек файла при любом положении -c
     opterr = 0;
     optind = 0;
     int option;
@@ -170,10 +170,12 @@ int config_parse_args(sim_config_t *cfg, int argc, char *argv[]) {
         if (option == 'h') {
             dprintf(STDOUT_FILENO,
                 "Использование: %s [параметры]\n"
-                "Сервер: ./sort_center --server IP PORT [параметры]\n"
+                "Сервер UDP: ./sort_center --udp IP PORT [параметры]\n"
+                "Клиенты UDP: ./sort_source --udp IP PORT LINE и ./sort_observer --udp IP PORT\n"
+                "Сервер TCP: ./sort_center --server IP PORT [параметры]\n"
                 "Участник: ./sort_center --worker SESSION ROLE INDEX (индекс с 0)\n"
                 "Роли: source, scanner, sorter, conveyor, service\n"
-                "  -n, --parcels N         Число посылок (0 — пустой запуск)\n"
+                "  -n, --parcels N         Число посылок (0 для пустого запуска)\n"
                 "  -d, --destinations N    Число направлений\n"
                 "  -l, --lines N           Число входных линий\n"
                 "  -s, --scanners N        Число сканеров\n"
@@ -193,7 +195,7 @@ int config_parse_args(sim_config_t *cfg, int argc, char *argv[]) {
                 "      --mode MODE         unnamed, named или independent\n"
                 "      --session NAME      Имя модели (буквы, цифры, _)\n"
                 "  -h, --help              Справка\n"
-                "CLI имеет приоритет над файлами. Остальные параметры задаются в .conf.\n", argv[0]);
+                "Параметры командной строки имеют приоритет над файлом .conf\n", argv[0]);
             return 1;
         }
         if (option == 'c' && config_load_file(cfg, optarg) != 0) return -1;
@@ -238,20 +240,22 @@ int config_parse_args(sim_config_t *cfg, int argc, char *argv[]) {
 }
 
 void config_print(const sim_config_t *c, int fd) {
-    dprintf(fd, "=== ИЗ-%d, вариант 34: Сортировочный центр ===\n", c->address[0] ? 4 : 3);
+    int task = c->udp ? 5 : c->address[0] ? 4 : 3;
+    dprintf(fd, "=== ИЗ-%d, вариант 34: Сортировочный центр ===\n", task);
     dprintf(fd, "Режим: %s; сессия: %s\n", c->ipc_mode, c->session);
-    if (c->address[0]) dprintf(fd, "TCP-сервер: %s:%s\n", c->address, c->port);
-    dprintf(fd, "Посылок: %u; направлений: %u; входных линий: %u\n",
-            c->num_parcels, c->num_destinations, c->num_input_lines);
-    dprintf(fd, "Сканеров: %u; сортировщиков: %u; время обработки: %u / %u тактов\n",
+    if (c->address[0]) dprintf(fd, "%s-сервер: %s:%s\n", c->udp ? "UDP" : "TCP", c->address, c->port);
+    if (c->unlimited_mode) dprintf(fd, "Посылок: без ограничения\n");
+    else dprintf(fd, "Посылок: %u\n", c->num_parcels);
+    dprintf(fd, "Направлений: %u, входных линий: %u\n", c->num_destinations, c->num_input_lines);
+    dprintf(fd, "Сканеров: %u, сортировщиков: %u. Время обработки в тактах: %u / %u\n",
             c->num_scanners, c->num_sorters, c->scan_duration, c->sort_duration);
-    dprintf(fd, "Конвейер: %u ячеек, скорость %u ячеек/такт\n", c->conveyor_length, c->conveyor_speed);
+    dprintf(fd, "Длина ленты в ячейках: %u, скорость: %u ячеек/такт\n", c->conveyor_length, c->conveyor_speed);
     dprintf(fd, "Вместимости: вход %u; промежуточный %u; выход %u; ручная зона %u\n",
             c->input_buffer_cap, c->intermediate_buffer_cap, c->output_bin_cap, c->manual_buffer_cap);
-    dprintf(fd, "Поступление: каждые %u..%u тактов; ошибка чтения %u%%; повторов до %u\n",
+    dprintf(fd, "Интервал поступления в тактах: %u..%u, ошибка чтения %u%%, повторов до %u\n",
             c->arrival_interval_min, c->arrival_interval_max, c->label_error_prob_pct, c->max_rescan_attempts);
-    dprintf(fd, "Отгрузка каждые %u тактов; освобождение ручной зоны каждые %u тактов\n",
+    dprintf(fd, "Интервалы в тактах: отгрузка %u, освобождение ручной зоны %u\n",
             c->output_dispatch_interval, c->manual_service_interval);
-    dprintf(fd, "Seed: %u; такт: %u мс; неограниченный режим: %s; журнал: %s\n",
-            c->random_seed, c->step_delay_ms ? c->step_delay_ms : 1, c->unlimited_mode ? "да" : "нет", c->log_filepath);
+    dprintf(fd, "Seed: %u, такт: %u мс, журнал: %s\n",
+            c->random_seed, c->step_delay_ms ? c->step_delay_ms : 1, c->log_filepath);
 }

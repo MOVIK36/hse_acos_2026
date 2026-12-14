@@ -3,6 +3,7 @@
 #include "center.h"
 #include "io_logger.h"
 #include "tcp_server.h"
+#include "udp_server.h"
 #include <errno.h>
 #include <signal.h>
 #include <inttypes.h>
@@ -27,6 +28,9 @@ void install_signals(void) {
     sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
+    // Закрытие канала вывода не должно прерывать процесс с захваченным семафором
+    action.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &action, NULL);
 }
 
 typedef struct {
@@ -37,10 +41,10 @@ typedef struct {
 static uint32_t tick(const sort_center_t *c) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t ms = (now.tv_sec - c->started_at.tv_sec) * 1000 +
-                 (now.tv_nsec - c->started_at.tv_nsec) / 1000000;
+    int64_t ns = (now.tv_sec - c->started_at.tv_sec) * 1000000000LL +
+                 now.tv_nsec - c->started_at.tv_nsec;
     uint32_t tick_ms = c->cfg.step_delay_ms ? c->cfg.step_delay_ms : 1;
-    return (uint32_t)(ms / tick_ms);
+    return (uint32_t)(ns / 1000000 / tick_ms);
 }
 
 static bool stopped(sort_center_t *c) {
@@ -69,7 +73,7 @@ static bool pause_ticks(sort_center_t *c, uint32_t ticks) {
     return !stopped(c);
 }
 
-// Периодически проверяем остановку, в том числе при пустой/полной очереди.
+// Периодически проверяем остановку, в том числе при пустой/полной очереди
 static int timed_wait(ipc_sem_t *sem) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
@@ -108,7 +112,7 @@ static bool reserve_slot(sort_center_t *c, ipc_sem_t *sem, const char *tag, uint
     return wait_sem(c, sem);
 }
 
-// Один процесс на посылку. Родитель освобождает её ячейку после waitpid.
+// Один процесс на посылку. Родитель освобождает её ячейку после waitpid
 static void parcel_process(sort_center_t *c, unsigned slot) {
     parcel_job_t *p = &c->parcels[slot];
     fifo_queue_t *q = &c->inputs[p->data.source_line];
@@ -134,7 +138,7 @@ static void source_process(worker_arg_t *a) {
     fifo_queue_t *q = &c->inputs[a->index];
     while (!stopped(c)) {
         center_lock(c);
-        bool enough = !c->cfg.unlimited_mode && c->total_arrived >= c->cfg.num_parcels;
+        bool enough = input_complete(c);
         center_unlock(c);
         if (enough) break;
         uint32_t interval = c->cfg.arrival_interval_min +
@@ -145,7 +149,7 @@ static void source_process(worker_arg_t *a) {
             break;
         }
         center_lock(c);
-        enough = !c->cfg.unlimited_mode && c->total_arrived >= c->cfg.num_parcels;
+        enough = input_complete(c);
         if (c->stop || enough || c->total_arrived == UINT32_MAX) {
             bool exhausted = c->total_arrived == UINT32_MAX;
             center_unlock(c);
@@ -270,36 +274,43 @@ static void sorter_process(worker_arg_t *a) {
 static void conveyor_process(worker_arg_t *a) {
     sort_center_t *c = a->center;
     conveyor_line_t *line = &c->conveyors[a->index];
+    uint32_t length = c->cfg.conveyor_length;
     while (pause_ticks(c, 1)) {
         center_lock(c);
-        bool waited = false;
-        for (uint32_t step = 0; step < c->cfg.conveyor_speed; ++step) {
-            uint32_t last = c->cfg.conveyor_length - 1;
-            parcel_job_t *p = line->cells[last] ? &c->parcels[line->cells[last] - 1] : NULL;
-            if (p && sem_trywait(ipc_sem(&line->output_free)) == 0) {
-                line->cells[last] = 0;
-                if (!last) sem_post(ipc_sem(&line->entry_free));
-                p->data.stage = STAGE_OUTPUT_BIN;
-                p->data.completion_tick = tick(c);
-                ++line->output_count;
-                ++line->delivered;
-                ++c->total_delivered;
-                c->sum_transit_ticks += p->data.completion_tick - p->data.arrival_tick;
-                log_event(tick(c), "OUTPUT_DELIVERED", "Посылка #%03u: выход %u (%u/%u)",
-                          p->data.id, a->index + 1, line->output_count, c->cfg.output_bin_cap);
-                sem_post(ipc_sem(&p->done));
-            } else if (p && !waited) {
+        // Идём от выхода к началу ленты. Стоящую впереди посылку обгонять нельзя
+        uint32_t limit = length;
+        for (uint32_t pos = length; pos > 0; --pos) {
+            uint32_t i = pos - 1;
+            uint32_t slot = line->cells[i];
+            if (!slot) continue;
+
+            uint32_t next = i + c->cfg.conveyor_speed;
+            if (next >= length && limit == length) {
+                parcel_job_t *p = &c->parcels[slot - 1];
+                if (sem_trywait(ipc_sem(&line->output_free)) == 0) {
+                    line->cells[i] = 0;
+                    if (i == 0) sem_post(ipc_sem(&line->entry_free));
+                    p->data.stage = STAGE_OUTPUT_BIN;
+                    p->data.completion_tick = tick(c);
+                    ++line->output_count;
+                    ++line->delivered;
+                    ++c->total_delivered;
+                    c->sum_transit_ticks += p->data.completion_tick - p->data.arrival_tick;
+                    log_event(tick(c), "OUTPUT_DELIVERED", "Посылка #%03u: выход %u (%u/%u)",
+                              p->data.id, a->index + 1, line->output_count, c->cfg.output_bin_cap);
+                    sem_post(ipc_sem(&p->done));
+                    continue;
+                }
                 ++c->total_waits;
-                waited = true;
                 log_event(tick(c), "OUTPUT_STALL", "Посылка #%03u: выход %u полон", p->data.id, a->index + 1);
             }
-            for (uint32_t i = last; i > 0; --i) {
-                if (!line->cells[i] && line->cells[i - 1]) {
-                    line->cells[i] = line->cells[i - 1];
-                    line->cells[i - 1] = 0;
-                    if (i == 1) sem_post(ipc_sem(&line->entry_free));
-                }
+            if (next >= limit) next = limit - 1;
+            if (next != i) {
+                line->cells[next] = slot;
+                line->cells[i] = 0;
+                if (i == 0) sem_post(ipc_sem(&line->entry_free));
             }
+            limit = next;
         }
         center_unlock(c);
     }
@@ -311,8 +322,8 @@ static void service_process(worker_arg_t *a) {
     uint32_t next_output = c->cfg.output_dispatch_interval;
     uint32_t next_manual = c->cfg.manual_service_interval;
     while (pause_ticks(c, 1)) {
-        uint32_t now = tick(c);
         center_lock(c);
+        uint32_t now = tick(c);
         if (now >= next_output) {
             for (uint32_t d = 0; d < c->cfg.num_destinations; ++d) {
                 conveyor_line_t *line = &c->conveyors[d];
@@ -320,7 +331,7 @@ static void service_process(worker_arg_t *a) {
                 line->output_count = 0;
                 c->total_shipped += count;
                 for (uint32_t i = 0; i < count; ++i) sem_post(ipc_sem(&line->output_free));
-                if (count) log_event(now, "OUTPUT_SHIPPED", "Из выхода %u отгружено %u посылок", d + 1, count);
+                if (count) log_event(now, "OUTPUT_SHIPPED", "Выход %u: отгружено посылок %u", d + 1, count);
             }
             next_output = now + c->cfg.output_dispatch_interval;
         }
@@ -329,7 +340,7 @@ static void service_process(worker_arg_t *a) {
             c->manual_count = 0;
             c->total_manual_serviced += count;
             for (uint32_t i = 0; i < count; ++i) sem_post(ipc_sem(&c->manual_free));
-            if (count) log_event(now, "MANUAL_SERVICED", "Оператору передано %u посылок", count);
+            if (count) log_event(now, "MANUAL_SERVICED", "Передано оператору: %u", count);
             next_manual = now + c->cfg.manual_service_interval;
         }
         center_unlock(c);
@@ -352,7 +363,7 @@ static void print_summary(const sort_center_t *c, int fd, bool interrupted) {
     dprintf(fd, "  Незавершённых посылок: %u\n", c->total_arrived - c->total_delivered - c->total_manual_rejected);
 }
 
-// Порядок ролей одинаков для дочерних и независимо запущенных процессов.
+// Порядок ролей одинаков для дочерних и независимо запущенных процессов
 static unsigned worker_count(const sim_config_t *cfg) {
     return cfg->num_scanners + cfg->num_sorters + cfg->num_destinations +
            cfg->num_input_lines + 1;
@@ -372,17 +383,33 @@ static int worker_number(const sim_config_t *cfg, const char *role, unsigned ind
 }
 
 static void worker_process(sort_center_t *c, unsigned number) {
-    worker_arg_t a = {.center = c};
-    unsigned n = number;
-    if (n < c->cfg.num_scanners) { a.index = n; scanner_process(&a); }
-    else if ((n -= c->cfg.num_scanners) < c->cfg.num_sorters) { a.index = n; sorter_process(&a); }
-    else if ((n -= c->cfg.num_sorters) < c->cfg.num_destinations) { a.index = n; conveyor_process(&a); }
-    else if ((n -= c->cfg.num_destinations) == 0) service_process(&a);
-    else { a.index = n - 1; source_process(&a); }
-    center_lock(c);
-    c->workers[number].done = true;
-    log_event(tick(c), "WORKER_END", "Участник %u, PID %ld завершён", number, (long)getpid());
-    center_unlock(c);
+    const struct {
+        unsigned count;
+        const char *name;
+        void (*run)(worker_arg_t *);
+    } roles[] = {
+        {c->cfg.num_scanners, "Сканер", scanner_process},
+        {c->cfg.num_sorters, "Сортировщик", sorter_process},
+        {c->cfg.num_destinations, "Конвейер", conveyor_process},
+        {1, "Обслуживание накопителей", service_process},
+        {c->cfg.num_input_lines, "Источник", source_process}
+    };
+
+    unsigned index = number;
+    for (unsigned i = 0; i < sizeof(roles) / sizeof(roles[0]); ++i) {
+        if (index >= roles[i].count) {
+            index -= roles[i].count;
+            continue;
+        }
+        worker_arg_t arg = {.center = c, .index = index};
+        log_event(tick(c), "WORKER_START", "%s №%u, PID %ld", roles[i].name, index + 1, (long)getpid());
+        roles[i].run(&arg);
+        center_lock(c);
+        c->workers[number].done = true;
+        log_event(tick(c), "WORKER_END", "%s №%u, PID %ld", roles[i].name, index + 1, (long)getpid());
+        center_unlock(c);
+        return;
+    }
 }
 
 static bool register_worker(sort_center_t *c, unsigned number) {
@@ -393,7 +420,6 @@ static bool register_worker(sort_center_t *c, unsigned number) {
     }
     c->workers[number].pid = getpid();
     ++c->registered;
-    log_event(tick(c), "WORKER_START", "Участник %u, PID %ld подключён", number, (long)getpid());
     center_unlock(c);
     return true;
 }
@@ -413,7 +439,7 @@ int run_worker(const char *session, const char *role, const char *index_text) {
     unsigned long index = strtoul(index_text, &end, 10);
     if (*end || errno || index >= MAX_WORKERS) return 1;
     sort_center_t *c = NULL;
-    // Участников можно запускать сразу после координатора, пока он создаёт IPC.
+    // Участников можно запускать сразу после координатора, пока он создаёт IPC
     for (unsigned attempt = 0; attempt < 1500 && !stop_received; ++attempt) {
         if (center_open(session, &c) == 0) break;
         short_pause();
@@ -460,7 +486,7 @@ static bool children_finished(pid_t *pids, unsigned count, sort_center_t *c) {
     return all;
 }
 
-// Проверяем независимых участников: завершение отмечается под общим семафором.
+// Проверяем независимых участников: завершение отмечается под общим семафором
 static bool workers_finished(sort_center_t *c) {
     bool all = true;
     center_lock(c);
@@ -470,7 +496,7 @@ static bool workers_finished(sort_center_t *c) {
         all = false;
         if (kill(w->pid, 0) != 0 && errno == ESRCH) {
             c->failed = c->stop = true;
-            w->done = true; // Исчезнувший процесс уже не выставит эту отметку сам.
+            w->done = true; // Исчезнувший процесс уже не выставит эту отметку сам
         }
     }
     center_unlock(c);
@@ -483,38 +509,44 @@ int sim_run(const sim_config_t *cfg) {
         dprintf(STDERR_FILENO, "Не удалось создать IPC сессии %s: %s\n", cfg->session, strerror(errno));
         return 1;
     }
-    tcp_server_t *server = NULL;
-    if (cfg->address[0]) {
-        server = tcp_server_open(cfg);
-        if (!server) {
-            dprintf(STDERR_FILENO, "Не удалось запустить TCP-сервер: %s\n", strerror(errno));
+    bool network = cfg->address[0] != '\0';
+    const char *mode = network ? (cfg->udp ? "UDP" : "TCP") : cfg->ipc_mode;
+    tcp_server_t *tcp = NULL;
+    udp_server_t *udp = NULL;
+    if (network) {
+        if (cfg->udp) udp = udp_server_open(cfg);
+        else tcp = tcp_server_open(cfg);
+        if (!tcp && !udp) {
+            dprintf(STDERR_FILENO, "Не удалось запустить %s-сервер: %s\n", mode, strerror(errno));
             center_close(c, true);
             return 1;
         }
     }
-    if (logger_init(cfg->log_filepath, cfg->verbose_stdout, server != NULL) != 0) {
-        tcp_server_close(server);
+    if (logger_init(cfg->log_filepath, cfg->verbose_stdout, network) != 0) {
+        tcp_server_close(tcp);
+        udp_server_close(udp);
         center_close(c, true);
         return 1;
     }
     logger_set_semaphore(ipc_sem(&c->log_mutex));
     config_print(cfg, STDOUT_FILENO);
     config_print(cfg, logger_get_log_fd());
-    log_event(0, "SIM_START", "Сортировочный центр с процессами, режим %s", server ? "TCP" : cfg->ipc_mode);
+    log_event(0, "SIM_START", "Сортировочный центр с процессами, режим %s", mode);
     bool independent = strcmp(cfg->ipc_mode, "independent") == 0;
     pid_t workers[MAX_WORKERS] = {0}, parcels[MAX_PARCELS] = {0};
     uint32_t joined = 0;
     bool interrupted = false;
-    // Готовность публикуется только после создания всех семафоров и журнала.
+    // Готовность публикуется только после создания всех семафоров и журнала
     atomic_store(&c->ready, true);
     unsigned count = worker_count(cfg);
-    if (server) count -= cfg->num_input_lines;
+    if (network) count -= cfg->num_input_lines;
     if (!independent && (cfg->unlimited_mode || cfg->num_parcels)) {
         for (unsigned i = 0; i < count && !stopped(c); ++i) {
             pid_t pid = fork();
             if (pid == 0) {
-                tcp_server_close(server);
-                if (!register_worker(c, i)) _exit(1);
+                tcp_server_close(tcp);
+                udp_server_close(udp);
+                if (!register_worker(c, i)) _exit(stopped(c) ? 0 : 1);
                 worker_process(c, i);
                 logger_close();
                 center_close(c, false);
@@ -531,8 +563,12 @@ int sim_run(const sim_config_t *cfg) {
         }
         children_finished(workers, count, c);
         workers_finished(c);
-        if (server && tcp_server_step(server, c, tick(c)) != 0) {
+        if (tcp && tcp_server_step(tcp, c, tick(c)) != 0) {
             fail(c, "Ошибка работы TCP-сервера или отключение источника");
+            break;
+        }
+        if (udp && udp_server_step(udp, c, tick(c)) != 0) {
+            fail(c, "Ошибка работы UDP-сервера");
             break;
         }
         if (independent) {
@@ -546,15 +582,16 @@ int sim_run(const sim_config_t *cfg) {
                 break;
             }
         }
-        // Все fork выполняет один родитель, включая процессы каждой посылки.
+        // Только родитель запускает процессы посылок и вызывает waitpid
         for (unsigned slot = 0; slot < MAX_PARCELS; ++slot) {
             center_lock(c);
             bool requested = c->parcels[slot].state == 1 && !c->stop;
             if (requested) {
                 pid_t pid = fork();
                 if (pid == 0) {
-                    tcp_server_close(server);
-                    // Общий семафор освободит родитель.
+                    tcp_server_close(tcp);
+                    udp_server_close(udp);
+                    // Общий семафор освободит родитель
                     parcel_process(c, slot);
                     logger_close();
                     center_close(c, false);
@@ -577,7 +614,7 @@ int sim_run(const sim_config_t *cfg) {
                 ++joined;
                 if (!WIFEXITED(status) || WEXITSTATUS(status)) fail(c, "Ошибка процесса посылки");
                 center_lock(c);
-                // Уведомление уже прочитано посылкой. При остановке оно могло остаться.
+                // Уведомление уже прочитано посылкой. При остановке оно могло остаться
                 while (sem_trywait(ipc_sem(&c->parcels[slot].done)) == 0) {}
                 c->parcels[slot].state = 0;
                 sem_post(ipc_sem(&c->parcel_free));
@@ -590,13 +627,14 @@ int sim_run(const sim_config_t *cfg) {
             center_unlock(c);
             if (all_registered) break;
         }
-        short_pause();
+        if (udp) udp_server_wait(udp);
+        else short_pause();
     }
     center_lock(c);
     interrupted = (stop_received || c->stop) && !c->failed;
     c->stop = true;
     center_unlock(c);
-    // Источники и устройства должны выйти раньше, чем уничтожатся IPC-объекты.
+    // Источники и устройства должны выйти раньше, чем уничтожатся IPC-объекты
     while (!children_finished(workers, count, c) || !workers_finished(c)) short_pause();
     for (unsigned slot = 0; slot < MAX_PARCELS; ++slot) {
         if (!parcels[slot]) continue;
@@ -612,15 +650,15 @@ int sim_run(const sim_config_t *cfg) {
         (!interrupted && !c->failed && c->total_delivered + c->total_manual_rejected != c->total_arrived))
         fail(c, "Нарушен баланс посылок");
     log_event(tick(c), interrupted ? "SIM_INTERRUPT" : c->failed ? "SIM_ABORT" : "SIM_END",
-              "%s", server ? "Устройства и процессы посылок завершили работу" :
+              "%s", network ? "Устройства и процессы посылок завершили работу" :
               "Дочерние процессы собраны через waitpid, независимые участники закончили работу");
     print_summary(c, STDOUT_FILENO, interrupted);
     print_summary(c, logger_get_log_fd(), interrupted);
     int result = c->failed ? 1 : 0;
-    if (server) {
-        tcp_server_finish(server, c->failed);
-        tcp_server_close(server);
-    }
+    if (tcp) tcp_server_finish(tcp, c->failed);
+    if (udp) udp_server_finish(udp, c);
+    tcp_server_close(tcp);
+    udp_server_close(udp);
     center_close(c, true);
     return result;
 }

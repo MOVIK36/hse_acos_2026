@@ -29,8 +29,8 @@ typedef struct {
     uint32_t scan_duration;            // Время сканирования (тактов)
     uint32_t sort_duration;            // Время сортировки (тактов)
 
-    uint32_t label_error_prob_pct;     // Вероятность сбоя штрихкода (%)
-    uint32_t max_rescan_attempts;      // Лимит попыток рескана
+    uint32_t label_error_prob_pct;     // Вероятность ошибки чтения (%)
+    uint32_t max_rescan_attempts;      // Число повторов после первого чтения
 
     uint32_t step_delay_ms;            // Длительность условного такта (мс; 0 = 1 мс)
     uint32_t random_seed;              // Начальное значение генераторов
@@ -39,8 +39,9 @@ typedef struct {
     char ipc_mode[16];                // unnamed, named, independent
     char session[48];                 // Имя экземпляра общей памяти
     char address[16];                 // IPv4-адрес сервера, пустой для локального запуска
-    char port[6];                     // TCP-порт
-    char log_filepath[256];            // Путь к файлу лога
+    char port[6];                     // Порт сервера
+    bool udp;
+    char log_filepath[256];            // Путь к журналу
     bool verbose_stdout;               // Печать событий в консоль
 } sim_config_t;
 

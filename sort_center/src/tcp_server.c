@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "tcp_server.h"
 #include "io_logger.h"
-#include "tcp.h"
+#include "net.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +12,7 @@
 
 typedef struct {
     int fd;
-    unsigned line; // Номер входной линии с 1, 0 до регистрации.
+    unsigned line; // Номер входной линии с 1, 0 до регистрации
     bool observer, pending, waiting, closing;
     unsigned destination;
     char input[64], reply[96];
@@ -28,7 +28,7 @@ struct tcp_server {
 
 tcp_server_t *tcp_server_open(const sim_config_t *cfg) {
     struct sockaddr_in address;
-    if (tcp_address(cfg->address, cfg->port, &address) != 0) return NULL;
+    if (net_address(cfg->address, cfg->port, &address) != 0) return NULL;
     tcp_server_t *server = calloc(1, sizeof(*server));
     if (!server) return NULL;
     for (unsigned i = 0; i < MAX_CLIENTS; ++i) server->clients[i].fd = -1;
@@ -54,16 +54,12 @@ void tcp_server_close(tcp_server_t *server) {
     free(server);
 }
 
-static bool enough(const sort_center_t *c) {
-    return !c->cfg.unlimited_mode && c->total_arrived >= c->cfg.num_parcels;
-}
-
 static void reply(client_t *client, const char *message) {
     strcpy(client->reply, message);
     client->sent = 0;
 }
 
-// Неблокирующая отправка. Остаток ответа передаётся на следующем шаге.
+// Неблокирующая отправка. Остаток ответа передаётся на следующем шаге
 static int send_reply(client_t *client) {
     size_t remaining = strlen(client->reply) - client->sent;
     if (!remaining) return 0;
@@ -117,34 +113,16 @@ static void handle_command(tcp_server_t *server, client_t *client, const sim_con
 }
 
 static int accept_parcel(client_t *client, sort_center_t *c, uint32_t now) {
-    if (enough(c)) {
+    if (input_complete(c)) {
         reply(client, "DONE\n");
         client->pending = false;
         client->closing = true;
         return 0;
     }
-    if (c->total_arrived == UINT32_MAX) return -1;
-    ipc_sem_t *input = &c->inputs[client->line - 1].free_slots;
-    if (sem_trywait(ipc_sem(input)) != 0) {
-        if (errno != EAGAIN && errno != EINTR) return -1;
-        if (!client->waiting) {
-            client->waiting = true;
-            ++c->total_waits;
-            log_event(now, "INPUT_STALL", "Линия %u ожидает свободного входного накопителя", client->line);
-        }
-        return 0;
-    }
-    if (sem_trywait(ipc_sem(&c->parcel_free)) != 0) {
-        int error = errno;
-        sem_post(ipc_sem(input));
-        return error == EAGAIN || error == EINTR ? 0 : -1;
-    }
-    uint32_t id = request_parcel(c, client->line - 1, client->destination, now);
-    if (!id) {
-        sem_post(ipc_sem(input));
-        sem_post(ipc_sem(&c->parcel_free));
+    uint32_t id;
+    if (try_accept_parcel(c, client->line - 1, client->destination, now, &client->waiting, &id) != 0)
         return -1;
-    }
+    if (!id) return 0;
     snprintf(client->reply, sizeof(client->reply), "ACCEPT %u\n", id);
     client->pending = false;
     return 0;
@@ -173,7 +151,7 @@ static int read_command(tcp_server_t *server, client_t *client, const sim_config
     return 0;
 }
 
-// Журнал уже содержит события всех процессов. У наблюдателей независимые позиции чтения.
+// Журнал уже содержит события всех процессов. У наблюдателей независимые позиции чтения
 static int send_log(client_t *client) {
     char buffer[8192];
     ssize_t count = pread(logger_get_log_fd(), buffer, sizeof(buffer), client->log_offset);
@@ -203,7 +181,6 @@ int tcp_server_step(tcp_server_t *server, sort_center_t *c, uint32_t now) {
         *client = (client_t){.fd = fd};
     }
 
-    // Каждый клиент выполняет короткий шаг. Никто не ждёт чужой сокет.
     for (unsigned i = 0; i < MAX_CLIENTS; ++i) {
         client_t *client = &server->clients[i];
         if (client->fd < 0) continue;
@@ -220,7 +197,7 @@ int tcp_server_step(tcp_server_t *server, sort_center_t *c, uint32_t now) {
         }
         unsigned line = client->line;
         close_client(server, client);
-        if (line && !enough(c)) {
+        if (line && !input_complete(c)) {
             log_event(now, "SOURCE_DISCONNECT", "Источник линии %u отключился до конца подачи", line);
             return -1;
         }
@@ -228,7 +205,7 @@ int tcp_server_step(tcp_server_t *server, sort_center_t *c, uint32_t now) {
     for (unsigned i = 0; i < MAX_CLIENTS; ++i) {
         client_t *client = &server->clients[i];
         if (client->fd < 0 || !client->pending || client->reply[0]) continue;
-        if (server->sources < c->cfg.num_input_lines && !enough(c)) continue;
+        if (server->sources < c->cfg.num_input_lines && !input_complete(c)) continue;
         center_lock(c);
         int result = c->stop ? 0 : accept_parcel(client, c, now);
         center_unlock(c);
@@ -238,8 +215,8 @@ int tcp_server_step(tcp_server_t *server, sort_center_t *c, uint32_t now) {
 }
 
 void tcp_server_finish(tcp_server_t *server, bool failed) {
-    // Даём клиентам прочитать остаток журнала, включая итоговую статистику.
-    // Медленный получатель может задержать завершение максимум примерно на секунду.
+    // Даём клиентам прочитать остаток журнала, включая итоговую статистику
+    // Медленного получателя ждём около секунды
     for (unsigned step = 0; step < 500; ++step) {
         bool pending = false;
         for (unsigned i = 0; i < MAX_CLIENTS; ++i) {

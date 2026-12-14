@@ -30,7 +30,7 @@ int logger_init(const char *log_filepath, bool verbose_stdout, bool readback) {
         if (readback) {
             struct stat info;
             if (fstat(g_log_fd, &info) != 0 || !S_ISREG(info.st_mode) || ftruncate(g_log_fd, 0) != 0) {
-                dprintf(STDERR_FILENO, "[ERROR] Для TCP нужен обычный файл журнала с доступом на чтение и запись: %s\n",
+                dprintf(STDERR_FILENO, "[ERROR] Для сервера нужен обычный файл журнала с доступом на чтение и запись: %s\n",
                         log_filepath);
                 logger_close();
                 return -1;

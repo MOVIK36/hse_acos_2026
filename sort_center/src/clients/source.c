@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
-#include "tcp.h"
+#include "udp_client.h"
+#include <stdbool.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -9,8 +10,27 @@
 #include <string.h>
 #include <unistd.h>
 
+typedef struct {
+    unsigned destinations, min, max, delay, seed;
+} source_config_t;
+
+static int parse_settings(const char *text, source_config_t *cfg) {
+    unsigned long long seed;
+    if (sscanf(text, "%3u %7u %7u %5u %10llu", &cfg->destinations, &cfg->min, &cfg->max,
+               &cfg->delay, &seed) != 5 || !cfg->destinations || cfg->destinations > 100 ||
+        !cfg->min || cfg->max < cfg->min || cfg->max > 1000000 ||
+        !cfg->delay || cfg->delay > 60000 || seed > UINT32_MAX) return -1;
+    cfg->seed = (unsigned)seed;
+    return 0;
+}
+
+static uint64_t arrival_delay(source_config_t *cfg) {
+    unsigned interval = cfg->min + (unsigned)rand_r(&cfg->seed) % (cfg->max - cfg->min + 1);
+    return (uint64_t)cfg->delay * interval;
+}
+
 static int pause_arrival(int fd, uint64_t ms) {
-    // Если сервер завершится во время паузы, poll заметит закрытие сокета.
+    // Если сервер завершится во время паузы, poll заметит закрытие сокета
     struct pollfd socket = {.fd = fd, .events = POLLIN};
     while (ms) {
         int part = ms > INT_MAX ? INT_MAX : (int)ms;
@@ -28,22 +48,18 @@ static int run_source(FILE *input, unsigned line) {
     int length = snprintf(command, sizeof(command), "SOURCE %u\n", line);
     if (tcp_write(fd, command, (size_t)length) != 0 || !fgets(buffer, sizeof(buffer), input))
         return 1;
-    unsigned destinations, min, max, delay;
-    unsigned long long seed_value;
-    if (sscanf(buffer, "READY %3u %7u %7u %5u %10llu", &destinations, &min, &max, &delay, &seed_value) != 5 ||
-        !destinations || destinations > 100 || !min || max < min || max > 1000000 ||
-        !delay || delay > 60000 || seed_value > UINT32_MAX) {
+    source_config_t cfg;
+    if (strncmp(buffer, "READY ", 6) || parse_settings(buffer + 6, &cfg) != 0) {
         dprintf(STDERR_FILENO, "Сервер не принял источник: %s", buffer);
         return 1;
     }
-    unsigned seed = (unsigned)seed_value;
     dprintf(STDOUT_FILENO, "Источник линии %u подключён\n", line);
     for (;;) {
-        unsigned interval = min + (unsigned)rand_r(&seed) % (max - min + 1);
-        int ready = pause_arrival(fd, (uint64_t)delay * interval);
+        uint64_t delay = arrival_delay(&cfg);
+        int ready = pause_arrival(fd, delay);
         if (ready < 0) return 1;
         if (!ready) {
-            unsigned direction = 1 + (unsigned)rand_r(&seed) % destinations;
+            unsigned direction = 1 + (unsigned)rand_r(&cfg.seed) % cfg.destinations;
             length = snprintf(command, sizeof(command), "ADD %u\n", direction);
             if (tcp_write(fd, command, (size_t)length) != 0 && errno != EPIPE && errno != ECONNRESET)
                 return 1;
@@ -67,14 +83,58 @@ static int run_source(FILE *input, unsigned line) {
     }
 }
 
+static int run_udp_source(udp_client_t *client, unsigned line) {
+    char command[64];
+    snprintf(command, sizeof(command), "SOURCE %u", line);
+    int status = udp_request(client, command, "READY", 0);
+    if (status <= 0) return status < 0;
+
+    source_config_t cfg;
+    const char *settings = strchr(client->reply + 6, ' ');
+    if (!settings || parse_settings(settings, &cfg) != 0) {
+        dprintf(STDERR_FILENO, "Неверные параметры линии %u\n", line);
+        return 1;
+    }
+    dprintf(STDOUT_FILENO, "Источник линии %u подключён по UDP\n", line);
+    for (unsigned seq = 1; ; ++seq) {
+        status = udp_pause(client, arrival_delay(&cfg), seq);
+        if (status <= 0) break;
+        unsigned direction = 1 + (unsigned)rand_r(&cfg.seed) % cfg.destinations;
+        snprintf(command, sizeof(command), "ADD %u %u %u", client->token, seq, direction);
+        status = udp_request(client, command, "ACCEPT", seq);
+        if (status <= 0) break;
+        unsigned long long id;
+        if (sscanf(client->reply, "ACCEPT %*u %*u %10llu", &id) != 1 || !id || id > UINT32_MAX)
+            return 1;
+        dprintf(STDOUT_FILENO, "Линия %u: сервер принял посылку #%03llu, направление %u\n",
+                line, id, direction);
+    }
+    if (status < 0) return 1;
+    dprintf(STDOUT_FILENO, "Линия %u: подача завершена\n", line);
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
+    bool udp = argc > 1 && !strcmp(argv[1], "--udp");
+    if (udp) {
+        argv[1] = argv[0];
+        ++argv;
+        --argc;
+    }
     char *end;
     unsigned long line = argc == 4 ? strtoul(argv[3], &end, 10) : 0;
     if (argc != 4 || *argv[3] < '0' || *argv[3] > '9' || *end || !line || line > 100) {
-        dprintf(STDERR_FILENO, "Использование: %s IP PORT LINE (нумерация с 1)\n", argv[0]);
+        dprintf(STDERR_FILENO, "Использование: %s [--udp] IP PORT LINE (нумерация с 1)\n", argv[0]);
         return 1;
     }
-    int fd = tcp_connect(argv[1], argv[2]);
+    if (udp) {
+        udp_client_t client;
+        if (udp_open(&client, argv[1], argv[2]) < 0) return 1;
+        int result = run_udp_source(&client, (unsigned)line);
+        udp_close(&client);
+        return result;
+    }
+    int fd = net_connect(argv[1], argv[2], SOCK_STREAM);
     if (fd < 0) {
         perror("Подключение источника");
         return 1;
